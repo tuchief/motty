@@ -142,15 +142,19 @@ func (state *State) windowDockPlan(size gfx.Size) dockPlan {
 	var level dockLevel
 	hosts := state.hostsPanel.open && frame.Width >= hostsPanelMinFrame
 	floating := hosts && state.rdpWorkspaceHostsOverlay()
+	used := float32(0)
 	if hosts && !floating {
 		level.add(sidePanelHosts, state.dockSpec(sidePanelHosts, state.hostsPanelWidth(frame.Width), frame))
+		used += state.hostsPanelWidth(frame.Width) + dockGap
 	}
-	muxFrame := frame.Width
-	if hosts && !floating {
-		muxFrame -= state.hostsPanelWidth(frame.Width) + dockGap
-	}
+	muxFrame := frame.Width - used
 	if state.mux.open && !state.terminalOnly && muxFrame >= muxPanelMinFrame {
 		level.add(sidePanelMux, state.dockSpec(sidePanelMux, state.muxPanelWidth(muxFrame), frame))
+		used += state.muxPanelWidth(muxFrame) + dockGap
+	}
+	historyFrame := frame.Width - used
+	if state.history.panel.open && !state.terminalOnly && historyFrame >= historyPanelMinFrame {
+		level.add(sidePanelHistory, state.dockSpec(sidePanelHistory, state.historyPanelWidth(historyFrame), frame))
 	}
 	plan := level.solve(frame, gfx.Size{Width: minPaneWidth, Height: minPaneHeight}, state.snapScale)
 	if floating {
@@ -179,6 +183,7 @@ type savedPanelDocks struct {
 	Notes     savedPanelDock `json:"notes,omitzero"`
 	Assistant savedPanelDock `json:"assistant,omitzero"`
 	Mux       savedPanelDock `json:"mux,omitzero"`
+	History   savedPanelDock `json:"history,omitzero"`
 }
 
 func (docks *savedPanelDocks) panel(panel sidePanel) *savedPanelDock {
@@ -193,6 +198,10 @@ func (docks *savedPanelDocks) panel(panel sidePanel) *savedPanelDock {
 		return &docks.Notes
 	case sidePanelAssistant:
 		return &docks.Assistant
+	case sidePanelMux:
+		return &docks.Mux
+	case sidePanelHistory:
+		return &docks.History
 	}
 	return &docks.Mux
 }
@@ -236,6 +245,7 @@ var dockDividerIDs = [sidePanelCount]gfx.ID{
 	sidePanelNotes:     hitNoteSidebarDivider,
 	sidePanelAssistant: hitAIDivider,
 	sidePanelMux:       hitMuxDivider,
+	sidePanelHistory:   hitHistoryPanelDivider,
 }
 
 // dockPanelOfDivider is the panel whose divider the target is.
@@ -253,7 +263,7 @@ func dockPanelOfDivider(target gfx.ID) (sidePanel, bool) {
 
 // windowLevel reports whether the panel stands outside every workspace.
 func (panel sidePanel) windowLevel() bool {
-	return panel == sidePanelHosts || panel == sidePanelMux
+	return panel == sidePanelHosts || panel == sidePanelMux || panel == sidePanelHistory
 }
 
 // panelPlan is the plan of the level the panel stands in, and the room that
@@ -333,6 +343,12 @@ func (state *State) setSidePanelWidth(panel sidePanel, width float32, room gfx.R
 			return -1
 		}
 		state.mux.width = width
+	case sidePanelHistory:
+		width = fit(historyPanelMinWidth, min(historyPanelMaxWidth, room.Width*historyPanelMaxShare))
+		if width == state.history.panel.width {
+			return -1
+		}
+		state.history.panel.width = width
 	case sidePanelNotes:
 		v := state.noteSidebars[state.deck.ActiveWorkspace()]
 		if v == nil {
@@ -613,13 +629,21 @@ func (state *State) panelDrawerExtent(panel sidePanel, width float32, size gfx.S
 func (state *State) panelOutermost(panel sidePanel, size gfx.Size) bool {
 	edge := state.panelEdge(panel)
 	window := state.windowDockPlan(size)
+	if panel.windowLevel() {
+		for _, outer := range windowDockOrder {
+			if outer == panel {
+				return true
+			}
+			if window.docked(outer) && state.panelEdge(outer) == edge {
+				return false
+			}
+		}
+		return true
+	}
 	for other := sidePanel(0); other < sidePanelCount; other++ {
-		if other != panel && other.windowLevel() && window.docked(other) && state.panelEdge(other) == edge && (!panel.windowLevel() || other == sidePanelHosts) {
+		if other != panel && other.windowLevel() && window.docked(other) && state.panelEdge(other) == edge {
 			return false
 		}
-	}
-	if panel.windowLevel() {
-		return true
 	}
 	plan := state.workspaceDockPlan(state.deck.ActiveWorkspace(), size)
 	for _, outer := range workspaceDockOrder {
@@ -636,6 +660,10 @@ func (state *State) panelOutermost(panel sidePanel, size gfx.Size) bool {
 // workspaceDockOrder is the order the panels of a workspace stand in from their
 // edge inward.
 var workspaceDockOrder = [...]sidePanel{sidePanelAssistant, sidePanelMonitor, sidePanelFiles, sidePanelNotes}
+
+// windowDockOrder is the order the window-level panels stand in from their edge
+// inward.
+var windowDockOrder = [...]sidePanel{sidePanelHosts, sidePanelMux, sidePanelHistory}
 
 // paintPanelOuterEdge draws a docked panel's 1px boundary on the side where a
 // rail of the window frame stands. The frame takes the panel's own workspace

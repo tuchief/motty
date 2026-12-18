@@ -32,4 +32,12 @@ type HistoryMessages struct {
 	StatusNotConnected    string
 	StatusRemovedFmt      string
 	StatusRemoveFailedFmt string
+
+	Close                string
+	Resize               string
+	Copy                 string
+	CopyToTerminal       string
+	StatusNoPosition     string
+	StatusSessionClosed  string
+	StatusScrollbackGone string
 }

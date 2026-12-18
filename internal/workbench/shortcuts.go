@@ -1141,9 +1141,13 @@ func (state *State) executeShortcut(action shortcutAction) gfx.EventResult {
 	case shortcutZoomReset:
 		state.zoomTerminal(0, true)
 	case shortcutHistory:
-		if hasSession && session.term != nil {
-			state.openHistory(session)
-			result.Focus = hitHistorySearch
+		if state.activeSection == sectionTerminal {
+			state.toggleHistoryPanel()
+			if state.historyPanelVisible() {
+				result.Focus = hitHistoryPanelSearch
+			} else {
+				result.Focus = state.activeTerminalFocusHit()
+			}
 		}
 	case shortcutClearScreen:
 		if hasSession && session.term != nil {
