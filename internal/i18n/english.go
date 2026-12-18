@@ -4052,6 +4052,7 @@ var englishHistory = HistoryMessages{
 	Resize:               "Resize the command history panel",
 	Copy:                 "Copy",
 	CopyToTerminal:       "Copy to terminal",
+	Execute:              "Run",
 	StatusNoPosition:     "The position where this command ran is no longer available.",
 	StatusSessionClosed:  "The session that ran this command is closed.",
 	StatusScrollbackGone: "This command is no longer in the terminal's scrollback.",

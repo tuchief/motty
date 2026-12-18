@@ -39,7 +39,7 @@ func (panel sidePanel) tool() (toolbarGroup, string) {
 	case sidePanelMux:
 		return toolbarTerminal, "mux"
 	case sidePanelHistory:
-		return toolbarWindow, "history"
+		return toolbarTerminal, "history"
 	}
 	return toolbarWindow, "assistant"
 }

@@ -4052,6 +4052,7 @@ var chineseHistory = HistoryMessages{
 	Resize:               "调整命令历史面板宽度",
 	Copy:                 "复制",
 	CopyToTerminal:       "复制到终端",
+	Execute:              "执行",
 	StatusNoPosition:     "这条命令的执行位置已不可用。",
 	StatusSessionClosed:  "执行这条命令的会话已关闭。",
 	StatusScrollbackGone: "这条命令已不在终端的回滚缓冲区内。",

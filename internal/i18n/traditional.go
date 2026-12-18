@@ -4051,6 +4051,7 @@ var traditionalHistory = HistoryMessages{
 	Resize:               "調整指令歷史面板寬度",
 	Copy:                 "複製",
 	CopyToTerminal:       "複製到終端機",
+	Execute:              "執行",
 	StatusNoPosition:     "這條指令的執行位置已不可用。",
 	StatusSessionClosed:  "執行這條指令的工作階段已關閉。",
 	StatusScrollbackGone: "這條指令已不在終端機的回滾緩衝區內。",

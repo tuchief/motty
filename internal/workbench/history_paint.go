@@ -17,7 +17,7 @@ func (state *State) declareHistoryPanel() {
 		return
 	}
 	panel := &state.history.panel
-	placement := state.windowDockPlan(state.viewport).at[sidePanelHistory]
+	placement := state.workspaceDockPlan(state.deck.ActiveWorkspace(), state.viewport).at[sidePanelHistory]
 	if !placement.Docked || placement.Panel.Width <= 0 || placement.Panel.Height <= 0 {
 		panel.bounds, panel.body = gfx.Rect{}, gfx.Rect{}
 		panel.rowScope = 0
@@ -180,6 +180,7 @@ func (state *State) declareHistoryPanelMenu() {
 	}
 	m := state.messages.History
 	var rows menuRows
+	rows.add(components.ContextMenuItem{ID: hitHistoryMenuExecute, Label: m.Execute, Icon: lucideIcons[iconPlay]})
 	rows.add(components.ContextMenuItem{ID: hitHistoryMenuCopy, Label: m.Copy, Icon: lucideIcons[iconCopy]})
 	rows.add(components.ContextMenuItem{ID: hitHistoryMenuCopyToTerminal, Label: m.CopyToTerminal, Icon: lucideIcons[iconTerminal]})
 	state.declareRowsMenu(&menu.open, menu.at, hitHistoryMenuDismiss, &rows, state.chooseHistoryPanelMenu)
@@ -188,6 +189,10 @@ func (state *State) declareHistoryPanelMenu() {
 func (state *State) chooseHistoryPanelMenu(id gfx.ID) {
 	execution := state.history.panel.menu.execution
 	switch id {
+	case hitHistoryMenuExecute:
+		if result := state.executeHistoryExecution(execution); !result.Focus.IsZero() {
+			state.pendingFocus = result.Focus
+		}
 	case hitHistoryMenuCopy:
 		state.copyHistoryExecution(execution)
 	case hitHistoryMenuCopyToTerminal:

@@ -46,6 +46,7 @@ var (
 	hitHistoryPanelSearch        = tree.ID(historyPanelHits, "search")
 	hitHistoryPanelDivider       = tree.ID(historyPanelHits, "divider")
 	hitHistoryMenuDismiss        = tree.ID(historyPanelHits, "menu-dismiss")
+	hitHistoryMenuExecute        = tree.ID(historyPanelHits, "menu-execute")
 	hitHistoryMenuCopy           = tree.ID(historyPanelHits, "menu-copy")
 	hitHistoryMenuCopyToTerminal = tree.ID(historyPanelHits, "menu-copy-terminal")
 )
@@ -405,7 +406,7 @@ func (state *State) historyPanelWidth(frameWidth float32) float32 {
 
 // historyPanelVisible reports whether the window shows the panel now.
 func (state *State) historyPanelVisible() bool {
-	return state.terminalPage() && state.windowDockPlan(state.viewport).docked(sidePanelHistory)
+	return state.terminalPage() && state.workspaceDockPlan(state.deck.ActiveWorkspace(), state.viewport).docked(sidePanelHistory)
 }
 
 func (state *State) toggleHistoryPanel() {
@@ -577,6 +578,7 @@ func (state *State) revealHistoryAnchor(anchor historyAnchor) gfx.EventResult {
 	}
 	retained := int(line - screen.RetainedLine(0))
 	t.revealRetained(retained)
+	t.historyHighlightLogical, t.historyHighlightGen = anchor.logical, screen.BufferGeneration()
 	return result
 }
 

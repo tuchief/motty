@@ -34,6 +34,7 @@ type HistoryMessages struct {
 	StatusRemoveFailedFmt string
 
 	Close                string
+	Execute              string
 	Resize               string
 	Copy                 string
 	CopyToTerminal       string

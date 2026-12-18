@@ -110,6 +110,74 @@ func TestHistoryPanelRevealReportsMissingPosition(t *testing.T) {
 	}
 }
 
+func TestHistoryPanelToolSitsInTerminalSideRail(t *testing.T) {
+	group, key := sidePanelHistory.tool()
+	if group != toolbarTerminal || key != "history" {
+		t.Fatalf("history tool = group %d key %q, want terminal side rail", group, key)
+	}
+	if _, ok := toolbarSpecFor(toolbarWindow, "history"); ok {
+		t.Fatal("history tool is still in the window toolbar catalog")
+	}
+	if _, ok := toolbarSpecFor(toolbarTerminal, "history"); !ok {
+		t.Fatal("history tool is missing from the terminal toolbar catalog")
+	}
+	state, _ := panelState(t, nil)
+	var scratch [maxBarTools]barTool
+	found := false
+	for _, tool := range state.activeTerminalTools(&state.sessions[0], &scratch) {
+		if tool.id == hitHistoryOpen {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("active terminal rail does not list the history tool")
+	}
+}
+
+func TestHistoryPanelRevealHighlightsLineUntilTyping(t *testing.T) {
+	state, _ := panelState(t, nil)
+	state.options.HistoryPath = filepath.Join(t.TempDir(), "history.db")
+	state.history.on = true
+	session := &state.sessions[0]
+	logical, ok := session.term.screen.CurrentLogical()
+	if !ok || logical == 0 {
+		t.Skip("test terminal has no logical line under the cursor")
+	}
+	state.recordHistoryExecution(session, "echo hi", logical, true)
+	state.loadHistoryPanel()
+	if len(state.history.panel.entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(state.history.panel.entries))
+	}
+	run := state.history.panel.entries[0]
+	state.revealHistoryExecution(run)
+	if session.term.historyHighlightLogical != logical || session.term.historyHighlightGen != session.term.screen.BufferGeneration() {
+		t.Fatalf("highlight = logical %d gen %d, want %d gen %d",
+			session.term.historyHighlightLogical, session.term.historyHighlightGen, logical, session.term.screen.BufferGeneration())
+	}
+	state.typed(session, []byte("x"))
+	if session.term.historyHighlightLogical != 0 || session.term.historyHighlightGen != 0 {
+		t.Fatalf("typing left the history highlight at %d/%d", session.term.historyHighlightLogical, session.term.historyHighlightGen)
+	}
+}
+
+func TestHistoryPanelMenuExecuteRunsCommand(t *testing.T) {
+	state, shell := panelState(t, nil)
+	state.options.HistoryPath = filepath.Join(t.TempDir(), "history.db")
+	state.history.on = true
+	session := &state.sessions[0]
+	state.recordHistoryExecution(session, "echo hi", 0, false)
+	state.loadHistoryPanel()
+	if len(state.history.panel.entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(state.history.panel.entries))
+	}
+	state.history.panel.menu = historyPanelMenu{open: true, execution: state.history.panel.entries[0]}
+	state.chooseHistoryPanelMenu(hitHistoryMenuExecute)
+	if got := shell.typed(); !strings.Contains(got, "echo hi\r") {
+		t.Fatalf("menu execute sent %q to the shell, want echo hi with Enter", got)
+	}
+}
+
 func TestHistoryPanelClickRevealsAndDoubleClickRuns(t *testing.T) {
 	state, shell := panelState(t, nil)
 	state.options.HistoryPath = filepath.Join(t.TempDir(), "history.db")
