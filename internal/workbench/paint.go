@@ -165,6 +165,9 @@ const (
 	iconContainerd
 	iconCodeXml
 	iconTags
+	// iconLocateHost marks the tab menu's choice that reveals the tab's host
+	// in the host tree.
+	iconLocateHost
 )
 
 // terminalPage reports whether the window shows the panes of a workspace rather
@@ -195,6 +198,15 @@ func (state *State) beginInterfacePaint(canvas *gfx.Canvas) bool {
 	systemReduced := canvas.ReduceMotion()
 	canvas.SetReduceMotion(systemReduced || state.animationsOff)
 	return systemReduced
+}
+
+// tooltipSide is the edge a hovered hint opens on: an inline help icon shows
+// its note to the right, every other hint below its control.
+func tooltipSide(id gfx.ID) components.TooltipSide {
+	if id == hitFormCheckHelp {
+		return components.TooltipRight
+	}
+	return components.TooltipBottom
 }
 
 // Paint renders the application from state using stable hit identities.
@@ -318,7 +330,7 @@ func (state *State) Paint(canvas *gfx.Canvas, size gfx.Size) {
 		// The transfer tooltip is replaced by its hover preview. Keep the hit's
 		// Hint for assistive technology, but never paint a second label over it.
 		if canvas.Hovered() != hitTransferCenter && !state.hostDetail.suppressesTooltip() {
-			state.tooltip.Paint(canvas, state.Theme(), state.windowRect(), components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap}, components.HoverTooltipDelay)
+			state.tooltip.Paint(canvas, state.Theme(), state.windowRect(), components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap, SideOf: tooltipSide}, components.HoverTooltipDelay)
 		}
 		state.fileNotices.paintAt(canvas, state.Theme(), state.windowRect(), state.toastPlacement.position())
 		return
@@ -445,7 +457,7 @@ func (state *State) Paint(canvas *gfx.Canvas, size gfx.Size) {
 	sftpTooltipActive := state.activeSection == sectionSFTP && state.sftpWorkspace != nil &&
 		state.sftpTooltipHitInside(canvas, state.fileManagerPixelBounds(size))
 	if _, formatting := canvas.Hovered().In(hitNoteFormats); !formatting && canvas.Hovered() != hitTransferCenter && !sftpTooltipActive && !state.hostDetail.suppressesTooltip() {
-		state.tooltip.Paint(canvas, state.Theme(), viewport, components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap}, components.HoverTooltipDelay)
+		state.tooltip.Paint(canvas, state.Theme(), viewport, components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap, SideOf: tooltipSide}, components.HoverTooltipDelay)
 	}
 	state.fileNotices.paintAt(canvas, state.Theme(), gfx.Rect{Y: windowBarHeight, Width: size.Width, Height: max(size.Height-windowBarHeight, 0)}, state.toastPlacement.position())
 	if !state.workspaceTemplateFocusPending.IsZero() {
@@ -520,8 +532,13 @@ const (
 	// against the window's top edge (Fitts's law), as in Chrome and Edge.
 	barTabReach = (TitlebarHeight - barTabHeight) / 2
 	barGap      = float32(4)
-	barTabMin   = float32(96)
-	barTabMax   = float32(170)
+	// barDragGap is the extra empty strip the horizontal tab room keeps after
+	// the new-tab button for moving the window. The bar is the custom
+	// titlebar's move region, and once the full-height tab hit regions fill it
+	// they leave only barGap between them.
+	barDragGap = float32(28)
+	barTabMin  = float32(96)
+	barTabMax  = float32(170)
 )
 
 // tabGlideMotion is how a horizontal tab slides to the place its neighbours'
@@ -556,6 +573,7 @@ type barTab struct {
 	foreground   gfx.Color
 	title        ui.Box
 	output       outputAlertKind
+	program      programAlertKind
 	label        string
 	number       string // the tab's number, empty for a tab no number key reaches
 	workspace    layoutcore.WorkspaceInfo
@@ -802,6 +820,7 @@ func (state *State) WindowConfig(base app.Config) app.Config {
 			base.OnActivate()
 		}
 		state.windowInactive = false
+		state.activateFileClipboard()
 		state.syncTerminalFocus()
 		if w := state.activeSFTPWindow(); w != nil && state.modal == modalNone {
 			w.activate()
@@ -898,8 +917,8 @@ func (state *State) scrollWindow(event gfx.ScrollEvent) gfx.EventResult {
 		// The move picker and its backdrop own the wheel over the host list.
 		return state.Scroll(event)
 	}
-	if state.tabPickerOpen || state.aiMenuShown() {
-		// An open tab or chip menu is the page's popup and owns the wheel; its own
+	if state.tabPickerOpen || state.aiMenuShown() || state.ai.panel.contextMenu.open {
+		// An open tab or assistant menu is the page's popup and owns the wheel; its own
 		// scroll route (and its backdrop) decide where the event goes.
 		return state.windowPage().RouteWheel(event)
 	}
@@ -924,6 +943,12 @@ func (state *State) scrollWindow(event gfx.ScrollEvent) gfx.EventResult {
 	if state.sftpFileDialogOpen() || state.monitorProcessDetailsOpen() {
 		result := state.windowPage().RouteWheel(event)
 		result.Handled = true
+		return result
+	}
+	// A page overlay owns the wheel over its own panel before the hand-painted
+	// panels below run: they overlap the transfer center and page popovers, and
+	// the page knows which panel is on top and what it can scroll.
+	if result, handled := state.windowPage().RouteOverlayWheel(event); handled {
 		return result
 	}
 	panel := &state.ai.panel
@@ -1126,7 +1151,7 @@ func (state *State) windowBarGeometry(canvas *gfx.Canvas, width float32) barGeom
 	chrome := &state.chrome
 	leading, trailing := state.windowTitlebarInsets()
 	padLeft, padRight := state.windowBarLeftPad(), state.windowBarRightPad()
-	state.prepareToolbarDockTop()
+	state.prepareToolbarDockTop(canvas)
 	buttons := state.windowBarButtons()
 	leftButtons := state.toolbarDock.topLeft.visible
 	var broadcastLabel string
@@ -1273,7 +1298,13 @@ func (state *State) declareWindowBar(bar *windowBar, probe, backdrop bool, geome
 		// titles up to the maximum; uniform tabs all take the maximum. Either way
 		// they narrow together to barTabMin when the strip runs short. The new-tab
 		// button follows the last tab, or ends the room when they do not fit.
-		tabRoom := ui.Stack().Grow(1).MarginSides(0, barGap, 0, 0)
+		// Horizontal tabs keep a drag strip after the new-tab button; vertical
+		// tabs already leave the title slot empty for moving the window.
+		tabRoomRight := barGap
+		if state.tabOrientation != tabsVertical {
+			tabRoomRight += barDragGap
+		}
+		tabRoom := ui.Stack().Grow(1).MarginSides(0, tabRoomRight, 0, 0)
 		if state.tabOrientation == tabsVertical && visibleFileTabs == 0 {
 			tabRoom.Grow(0).Width(barButtonSize)
 		}
@@ -1397,6 +1428,7 @@ func (state *State) declareWorkspaceTab(workspace layoutcore.WorkspaceInfo, widt
 	label := state.tabLabel(workspace)
 	entry.label = label
 	entry.output = state.workspaceOutputAlert(workspace.ID)
+	entry.program = state.workspaceProgramAlert(workspace.ID)
 	editing := !compact && state.tabInlineEditing(workspace.ID)
 	tabOptions := gfx.HitOptions{Role: gfx.RoleTab, Selected: active}
 	// Every tab shows its full name as a tooltip on hover, so a long, elided
@@ -1451,7 +1483,7 @@ func (state *State) declareWorkspaceTab(workspace layoutcore.WorkspaceInfo, widt
 			return
 		}
 		titleColor := foreground
-		if entry.output != outputAlertNone {
+		if entry.output != outputAlertNone || entry.program != programAlertNone {
 			titleColor.Alpha = 0
 		}
 		var title ui.Box
@@ -1505,7 +1537,7 @@ func (state *State) workspaceTabHint(workspace layoutcore.WorkspaceInfo, label, 
 		hint = directory
 	}
 	if session != nil {
-		hint = session.tabHoverLead(session.tabHoverIdentity(hint, number, state.messages.TabSessionIDFmt), state.tabHoverDetail(session))
+		hint = session.tabHoverLead(session.tabHoverIdentity(hint, number, state.messages.TabSessionIDFmt, state.desktopMCPSessionID(session)), state.tabHoverDetail(session))
 	}
 	// A desktop keeps its size and protection in the status line under the
 	// picture, which the host may have hidden: the tab says it on hover instead,
@@ -1556,22 +1588,28 @@ func (state *State) tabHoverDetail(session *Session) string {
 		notes = session.host.notesTip
 	}
 	label := state.messages.FieldTags
+	program := state.programStatusHint(session)
 	if session.tabDetailValid && session.tabDetailAddress == address && session.tabDetailProtocol == protocol &&
-		session.tabDetailTags == tags && session.tabDetailNotes == notes && session.tabDetailLabel == label {
+		session.tabDetailTags == tags && session.tabDetailNotes == notes && session.tabDetailLabel == label &&
+		session.tabDetailProgram == program {
 		return session.tabDetail
 	}
 	session.tabDetailAddress, session.tabDetailProtocol = address, protocol
 	session.tabDetailTags, session.tabDetailNotes = tags, notes
-	session.tabDetailLabel = label
+	session.tabDetailLabel, session.tabDetailProgram = label, program
 	session.tabDetailValid = true
 	var builder strings.Builder
-	if protocol != "" {
+	if program != "" {
+		builder.WriteString(program)
+	}
+	if protocol != "" || address != "" {
+		if builder.Len() > 0 {
+			builder.WriteByte('\n')
+		}
 		builder.WriteString(protocol)
-		if address != "" {
+		if protocol != "" && address != "" {
 			builder.WriteByte(' ')
 		}
-	}
-	if address != "" {
 		builder.WriteString(address)
 	}
 	if tags != "" {
@@ -1594,25 +1632,37 @@ func (state *State) tabHoverDetail(session *Session) string {
 
 // Numbered tabs lead with the shortcut position shown on the tab. Keep the
 // stable ID used by the assistant on its own line, even if the numbers match.
-func (session *Session) tabHoverIdentity(label, number, idFmt string) string {
+func (session *Session) tabHoverIdentity(label, number, idFmt, mcpID string) string {
 	if session.tabHintID == session.ID && session.tabHintLabel == label &&
-		session.tabHintNumber == number && session.tabHintIDFmt == idFmt && session.tabHint != "" {
+		session.tabHintNumber == number && session.tabHintIDFmt == idFmt &&
+		session.tabHintMCPID == mcpID && session.tabHint != "" {
 		return session.tabHint
 	}
 	session.tabHintID, session.tabHintLabel = session.ID, label
-	session.tabHintNumber, session.tabHintIDFmt = number, idFmt
+	session.tabHintNumber, session.tabHintIDFmt, session.tabHintMCPID = number, idFmt, mcpID
 	prefix := number
-	if prefix == "" {
+	if prefix == "" && mcpID == "" {
 		prefix = sessionHandle(session.ID)
 	}
-	if label != "" {
-		prefix += ":" + label
+	identity := label
+	if prefix != "" {
+		identity = prefix
+		if label != "" {
+			identity += ":" + label
+		}
 	}
-	if number != "" {
-		prefix += "\n" + fmt.Sprintf(idFmt, session.ID)
+	if number != "" || mcpID != "" {
+		id := mcpID
+		if id == "" {
+			id = sessionHandle(session.ID)
+		}
+		if identity != "" {
+			identity += "\n"
+		}
+		identity += fmt.Sprintf(idFmt, id)
 	}
-	session.tabHint = prefix
-	return prefix
+	session.tabHint = identity
+	return identity
 }
 
 // tabHoverLead caches the identity line and the detail block joined as the tab
@@ -1736,6 +1786,14 @@ func (state *State) pinnedSFTPSlotWidth(canvas *gfx.Canvas, count int) float32 {
 	return pinnedSFTPCloseSize
 }
 
+const (
+	pinnedSFTPTabMarginLeft   = float32(6)
+	pinnedSFTPTabMarginRight  = float32(6)
+	pinnedSFTPTabDividerWidth = float32(1)
+	pinnedSFTPTabDividerLeft  = float32(4)
+	pinnedSFTPTabDividerRight = float32(8)
+)
+
 func (state *State) pinnedSFTPWidth(canvas *gfx.Canvas, count int) float32 {
 	m := state.messages.SFTPWindow
 	const padX = float32(10)
@@ -1767,9 +1825,9 @@ func (state *State) declarePinnedSFTPTab(bar *windowBar, probe bool) {
 	slotW := state.pinnedSFTPSlotWidth(ui.Canvas(), count)
 	width := state.pinnedSFTPWidth(ui.Canvas(), count)
 	if probe {
-		ui.Slot().Size(width, barTabHeight).Shrink(0).MarginSides(0, 6, 0, 6)
+		ui.Slot().Size(width, barTabHeight).Shrink(0).MarginSides(0, pinnedSFTPTabMarginRight, 0, pinnedSFTPTabMarginLeft)
 		if showDivider {
-			ui.Slot().Size(1, 14).Shrink(0).MarginSides(0, 8, 0, 4)
+			ui.Slot().Size(pinnedSFTPTabDividerWidth, 14).Shrink(0).MarginSides(0, pinnedSFTPTabDividerRight, 0, pinnedSFTPTabDividerLeft)
 		}
 		return
 	}
@@ -1787,7 +1845,7 @@ func (state *State) declarePinnedSFTPTab(bar *windowBar, probe bool) {
 
 	if active {
 		topInset := max((windowBarHeight-barTabHeight)/2, 4)
-		ui.Column().Height(windowBarHeight).Shrink(0).MarginSides(0, 6, 0, 6).Children(func() {
+		ui.Column().Height(windowBarHeight).Shrink(0).MarginSides(0, pinnedSFTPTabMarginRight, 0, pinnedSFTPTabMarginLeft).Children(func() {
 			ui.Slot().Height(topInset).Shrink(0)
 			bar.pinnedSFTP = ui.Row().Size(width, max(windowBarHeight-topInset, barTabHeight)).Shrink(0).
 				PadSides(0, 10, topInset, 10).Items(ui.Center).
@@ -1806,7 +1864,7 @@ func (state *State) declarePinnedSFTPTab(bar *windowBar, probe bool) {
 		if hovered {
 			fill, fg = pal.tabHover, pal.text
 		}
-		ui.Row().Height(barTabHeight).Shrink(0).MarginSides(0, 6, 0, 6).
+		ui.Row().Height(barTabHeight).Shrink(0).MarginSides(0, pinnedSFTPTabMarginRight, 0, pinnedSFTPTabMarginLeft).
 			PadSides(0, 10, 0, 10).Gap(6).Items(ui.Center).Radius(radius.item).Background(fill).
 			HitWith(hitPinnedSFTP, m.Title, gfx.HitOptions{Role: gfx.RoleTab, Selected: false, Hint: m.Title}).Children(func() {
 			ui.Icon(lucideIcons[iconFolderOpen]).Size(14, 14).Color(fg).Shrink(0)
@@ -1839,7 +1897,7 @@ func (state *State) declarePinnedSFTPTab(bar *windowBar, probe bool) {
 		if pal.dark {
 			divider = pal.line.Mix(pal.muted, 0.15)
 		}
-		ui.Slot().Width(1).Height(14).Shrink(0).MarginSides(0, 8, 0, 4).Background(divider)
+		ui.Slot().Width(pinnedSFTPTabDividerWidth).Height(14).Shrink(0).MarginSides(0, pinnedSFTPTabDividerRight, 0, pinnedSFTPTabDividerLeft).Background(divider)
 	}
 }
 
@@ -2221,13 +2279,13 @@ func (state *State) declareNavigation() {
 			width, height := state.lockupDimensions()
 			state.chrome.lockup = ui.Slot().Size(width, height).MarginSides(15, 0, 20, 0).Self(ui.Center)
 		}
-		if !state.verticalTabsInRail() {
-			state.declareNavigationPages()
-		}
 		if state.verticalTabsInRail() {
 			state.declareVerticalTabsNav()
 		} else {
-			ui.Spacer()
+			// A window shorter than every page row shows the rows it has room
+			// for and scrolls to the rest, leaving the logo above and Settings
+			// below in place.
+			ui.Scroll().Grow(1).Basis(0).MinHeight(0).FillWidth().Scrollbars().Children(state.declareNavigationPages)
 		}
 		// Above the Settings, at the bottom of the sidebar, the lock when the
 		// application has one. A dev build also puts the component gallery there
@@ -3250,6 +3308,14 @@ func (state *State) paintHostListTable(canvas *gfx.Canvas, treeBounds gfx.Rect) 
 	viewport := list.area.Rect()
 	list.viewport = viewport
 	if state.hostRevealID != 0 {
+		if row := state.hostListRowIndex(state.hostRevealID); row >= 0 {
+			// Ask for the row after the tree declared the rows a cleared search
+			// or filter brought back: a request made before the declaration is
+			// clamped to the shorter content the list had before. The frame
+			// request carries the scroll to the paint that can apply it.
+			list.tree.ScrollIntoView(row)
+			canvas.RequestFrame()
+		}
 		state.focusHostListRow(canvas, state.hostRevealID)
 		state.hostRevealID = 0
 	}
@@ -3825,6 +3891,7 @@ var lucideIcons = [...]gfx.Icon{
 	iconContainerd:          icons.Containerd,
 	iconCodeXml:             icons.CodeXml,
 	iconTags:                icons.Tags,
+	iconLocateHost:          icons.LocateFixed,
 }
 
 func paintIcon(canvas *gfx.Canvas, kind uint8, bounds gfx.Rect, foreground gfx.Color) {
@@ -4245,6 +4312,7 @@ func (state *State) declareHostFormBody(title string) {
 					b.group = ui.Slot().Grow(1)
 					b.tags = ui.Slot().Grow(1)
 				})
+				state.declareLoginSteps()
 				ui.Row().Height(rowHeight).Gap(8).Children(func() {
 					b.iconField = ui.Slot().Grow(1)
 					state.declareHostIconPicker(b.iconField, rowHeight)
@@ -4329,10 +4397,10 @@ func (state *State) declareHostFormBody(title string) {
 					})
 				}
 				if editor.protocol == protocolTelnet {
-					// Telnet has the Backspace key alone, under its address.
+					// Telnet has the Backspace key alone, under its address and login.
 					endpoint := b.endpoint
 					endpoint.Children(func() {
-						ui.Column().Absolute().Left(0).Right(0).Top(rowHeight).Height(rowHeight).Children(func() {
+						ui.Column().Absolute().Left(0).Right(0).Top(2 * rowHeight).Height(rowHeight).Children(func() {
 							b.backspace = state.declareHostBackspaceChoice()
 						})
 					})
@@ -4686,23 +4754,30 @@ var hostSystemChoices = [...]struct {
 	{sshconn.SystemAmazonLinux, "Amazon Linux"},
 	{sshconn.SystemAnolis, "Anolis OS"},
 	{sshconn.SystemArch, "Arch Linux"},
+	{sshconn.SystemArtix, "Artix Linux"},
 	{sshconn.SystemAzureLinux, "Azure Linux"},
 	{sshconn.SystemCentOS, "CentOS"},
 	{sshconn.SystemDebian, "Debian"},
 	{sshconn.SystemDevuan, "Devuan"},
 	{sshconn.SystemDeepin, "deepin"},
 	{sshconn.SystemElementary, "elementary OS"},
+	{sshconn.SystemEndeavourOS, "EndeavourOS"},
 	{sshconn.SystemFedora, "Fedora"},
 	{sshconn.SystemFnOS, "fnOS"},
 	{sshconn.SystemFreeBSD, "FreeBSD"},
 	{sshconn.SystemGentoo, "Gentoo"},
 	{sshconn.SystemKali, "Kali Linux"},
+	{sshconn.SystemKDENeon, "KDE neon"},
+	{sshconn.SystemKubuntu, "Kubuntu"},
 	{sshconn.SystemKylin, "Kylin"},
 	{sshconn.SystemLinux, "Linux"},
 	{sshconn.SystemMint, "Linux Mint"},
 	{sshconn.SystemDarwin, "macOS"},
 	{sshconn.SystemManjaro, "Manjaro"},
+	{sshconn.SystemNetBSD, "NetBSD"},
 	{sshconn.SystemNixOS, "NixOS"},
+	{sshconn.SystemNobara, "Nobara Linux"},
+	{sshconn.SystemOpenBSD, "OpenBSD"},
 	{sshconn.SystemOpenEuler, "openEuler"},
 	{sshconn.SystemOpenMediaVault, "OpenMediaVault"},
 	{sshconn.SystemOpenSUSE, "openSUSE"},
@@ -4711,11 +4786,14 @@ var hostSystemChoices = [...]struct {
 	{sshconn.SystemPopOS, "Pop!_OS"},
 	{sshconn.SystemProxmox, "Proxmox VE"},
 	{sshconn.SystemQNAP, "QNAP QTS"},
+	{sshconn.SystemQubes, "Qubes OS"},
 	{sshconn.SystemRaspberryPi, "Raspberry Pi OS"},
 	{sshconn.SystemRedHat, "Red Hat"},
 	{sshconn.SystemRocky, "Rocky Linux"},
 	{sshconn.SystemSlackware, "Slackware"},
+	{sshconn.SystemSolus, "Solus"},
 	{sshconn.SystemSynology, "Synology DSM"},
+	{sshconn.SystemTails, "Tails"},
 	{sshconn.SystemTencentOS, "TencentOS"},
 	{sshconn.SystemTrueNAS, "TrueNAS"},
 	{sshconn.SystemUbuntu, "Ubuntu"},

@@ -44,6 +44,7 @@ type HostInfo struct {
 	ID      string
 	Title   string
 	Address string
+	Group   string
 }
 
 type HostLister interface {
@@ -105,6 +106,12 @@ type Backend interface {
 	Remove(ctx context.Context, args tools.SFTPRemoveArgs) error
 }
 
+// A desktop terminal can change while the user is considering a request.
+// Bind the destination before approval and recheck it in the returned write.
+type terminalSendPlanner interface {
+	PrepareSend(context.Context, tools.TerminalSendArgs) (label string, write func() (int, error), err error)
+}
+
 // Request is what the user is asked to approve.
 type Request struct {
 	Tool         string
@@ -141,6 +148,8 @@ const (
 
 // Gate decides and runs tool calls.
 type Gate struct {
+	// Settings binds local settings to the caller's window and approval UI.
+	Settings func(context.Context, string, []byte) Result
 	// NotesEnabled makes the note tools reachable through a backend that
 	// implements NotesBackend: the in-app agent and the external servers that
 	// offer the library.
@@ -153,12 +162,13 @@ type Gate struct {
 	// the user's explicit request, not the MCP access level.
 	NotesWriteFullAccess bool
 	// HostManageEnabled makes the host catalog tools reachable through a
-	// backend that implements HostManageBackend. Only the window-free server
-	// sets it.
+	// backend that implements HostManageBackend. The window-free server and the
+	// in-app agent set it.
 	HostManageEnabled bool
 	// HostWriteFullAccess refuses both host catalog tools outside ModeAllowAll.
-	// It is set wherever HostManageEnabled is, so reading the whole catalog is
-	// no more available than changing it.
+	// The window-free server sets it, so reading the whole catalog is no more
+	// available than changing it; the in-app agent leaves it false and asks the
+	// user before each edit.
 	HostWriteFullAccess bool
 	// ForwardManageEnabled makes the saved port forward tools reachable through
 	// a backend that implements ForwardManageBackend. Only the window-free server
@@ -279,6 +289,12 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 	if g.Mode == ModeObserve && spec.Kind != tools.Read {
 		return Result{Text: "this connection is read-only: " + name + " is not allowed", IsError: true, Denied: true}
 	}
+	if name == tools.NameSettingsSearch || name == tools.NameSettingsSet {
+		if g.Settings == nil {
+			return Result{Text: "settings unavailable", IsError: true, Denied: true}
+		}
+		return g.Settings(ctx, name, raw)
+	}
 	if name == tools.NameNoteQuery || name == tools.NameNoteEdit {
 		return g.runNotesTool(ctx, name, raw)
 	}
@@ -312,7 +328,8 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 	}
 	switch name {
 	case tools.NameListHosts:
-		if _, err := tools.DecodeListHosts(raw); err != nil {
+		args, err := tools.DecodeListHosts(raw)
+		if err != nil {
 			return failure(err)
 		}
 		if g.Target != nil {
@@ -326,7 +343,8 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 		if err != nil {
 			return failure(err)
 		}
-		return Result{Text: formatHosts(hosts)}
+		hosts = filterHosts(hosts, args.Group)
+		return Result{Text: formatHosts(hosts, args.Group)}
 	case tools.NameListSessions:
 		if _, err := tools.DecodeListSessions(raw); err != nil {
 			return failure(err)
@@ -510,10 +528,18 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 		} else {
 			assessment.Reasons = append(assessment.Reasons, rawInputReason)
 		}
-		if denied := g.ask(ctx, name, tools.Exec, args.Session, tools.TerminalSendSummary(args), assessment); denied != nil {
+		request := Request{Tool: name, Kind: tools.Exec, Session: args.Session, Summary: tools.TerminalSendSummary(args), Assessment: assessment}
+		write := func() (int, error) { return g.Backend.Send(ctx, args) }
+		if planner, ok := g.Backend.(terminalSendPlanner); ok {
+			request.SessionLabel, write, err = planner.PrepareSend(ctx, args)
+			if err != nil {
+				return failure(err)
+			}
+		}
+		if denied := g.AuthorizeAction(ctx, request); denied != nil {
 			return *denied
 		}
-		sent, err := g.Backend.Send(ctx, args)
+		sent, err := write()
 		if err != nil {
 			return failure(err)
 		}
@@ -869,13 +895,51 @@ func (s SessionInfo) TabNumberMetadata() string {
 	return fmt.Sprintf(" [visible_tab_number=%q session_id=%q]", s.TabNumber, s.ID)
 }
 
-func formatHosts(hosts []HostInfo) string {
+func filterHosts(hosts []HostInfo, group *string) []HostInfo {
+	if group == nil {
+		return hosts
+	}
+	filtered := make([]HostInfo, 0, len(hosts))
+	for _, host := range hosts {
+		if hostGroupMatches(host.Group, *group) {
+			filtered = append(filtered, host)
+		}
+	}
+	return filtered
+}
+
+func hostGroupMatches(hostGroup, filter string) bool {
+	if filter == "" {
+		return strings.TrimSpace(hostGroup) == ""
+	}
+	normalized := hostGroup
+	if strings.Contains(normalized, "/") {
+		var segments []string
+		for _, segment := range strings.Split(normalized, "/") {
+			if segment = strings.TrimSpace(segment); segment != "" {
+				segments = append(segments, segment)
+			}
+		}
+		normalized = strings.Join(segments, "/")
+	} else {
+		normalized = strings.TrimSpace(normalized)
+	}
+	return normalized == filter || strings.HasPrefix(normalized, filter+"/")
+}
+
+func formatHosts(hosts []HostInfo, group *string) string {
 	if len(hosts) == 0 {
+		if group != nil {
+			if *group == "" {
+				return "no ungrouped hosts are open to agents"
+			}
+			return fmt.Sprintf("no hosts in group %q are open to agents", *group)
+		}
 		return "no hosts are open to agents"
 	}
 	var output strings.Builder
 	for _, host := range hosts {
-		fmt.Fprintf(&output, "%s: %s %s\n", host.ID, host.Title, host.Address)
+		fmt.Fprintf(&output, "%s: %s %s group=%q\n", host.ID, host.Title, host.Address, host.Group)
 	}
 	return strings.TrimRight(output.String(), "\n")
 }

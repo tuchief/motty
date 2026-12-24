@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -142,6 +143,82 @@ func TestTerminalCommandBlocksSettingIsPersisted(t *testing.T) {
 	if (&State{}).snapshot().TerminalCommandBlocks {
 		t.Fatal("command blocks must be off by default")
 	}
+}
+
+func TestTerminalSixelGlobalCompatibilityModePersistsAndOverridesHosts(t *testing.T) {
+	options := testOptions(t)
+	state := newTestState(t, options)
+	normal, relay, optin := newTerminal(10, 2), newTerminal(10, 2), newTerminal(10, 2)
+	state.sessions = append(state.sessions,
+		Session{ID: 1, term: normal},
+		Session{ID: 2, term: relay, host: Host{SixelMode: hostSixelOff}},
+		Session{ID: 3, term: optin, host: Host{SixelMode: hostSixelOn}},
+	)
+	state.configureTerminal(&state.sessions[0])
+	state.configureTerminal(&state.sessions[1])
+	state.configureTerminal(&state.sessions[2])
+	probe := func(tr *terminal) string {
+		var replies bytes.Buffer
+		tr.screen.SetReply(func(p []byte) { replies.Write(p) })
+		tr.screen.Write([]byte("\x1b[c"))
+		return replies.String()
+	}
+	if got := probe(normal); got != "\x1b[?62;4;22c" {
+		t.Fatalf("normal host DA1 = %q", got)
+	}
+	if got := probe(relay); got != "\x1b[?62;22c" {
+		t.Fatalf("compatible host DA1 = %q", got)
+	}
+	if got := probe(optin); got != "\x1b[?62;4;22c" {
+		t.Fatalf("opt-in host DA1 = %q", got)
+	}
+	state.setTerminalSixelCompatMode(true)
+	if got := probe(normal); got != "\x1b[?62;22c" {
+		t.Fatalf("global compatibility normal DA1 = %q", got)
+	}
+	if got := probe(relay); got != "\x1b[?62;22c" {
+		t.Fatalf("global compatibility relay DA1 = %q", got)
+	}
+	if got := probe(optin); got != "\x1b[?62;4;22c" {
+		t.Fatalf("global compatibility opt-in DA1 = %q", got)
+	}
+	state.setTerminalSixelCompatMode(false)
+	if got := probe(normal); got != "\x1b[?62;4;22c" {
+		t.Fatalf("restored normal DA1 = %q", got)
+	}
+	if got := probe(relay); got != "\x1b[?62;22c" {
+		t.Fatalf("restored relay DA1 = %q", got)
+	}
+	if got := probe(optin); got != "\x1b[?62;4;22c" {
+		t.Fatalf("restored opt-in DA1 = %q", got)
+	}
+	state.setTerminalSixelCompatMode(true)
+	restored := newTestState(t, options)
+	if !restored.terminalSixelCompatMode || !restored.snapshot().TerminalSixelCompatMode {
+		t.Fatal("global Sixel compatibility mode did not persist")
+	}
+	restored.restoreSettingsDefaults(settingsTerminal, settingsTabTerminalDisplay)
+	if restored.terminalSixelCompatMode {
+		t.Fatal("restoring terminal display defaults left global Sixel compatibility mode enabled")
+	}
+}
+
+func TestHostSixelCompatibilityModePersists(t *testing.T) {
+	options := testOptions(t)
+	state := newTestState(t, options)
+	state.hosts = append(state.hosts, Host{ID: state.nextHostID, CatalogID: "host_relay", Label: "Relay", Address: "relay.example.com", Protocol: protocolSSH, SixelMode: hostSixelOff})
+	state.nextHostID++
+	state.save()
+	restored := newTestState(t, options)
+	for _, host := range restored.hosts {
+		if host.CatalogID == "host_relay" {
+			if host.SixelMode != hostSixelOff {
+				t.Fatal("host Sixel compatibility mode did not persist")
+			}
+			return
+		}
+	}
+	t.Fatal("the relay host was not restored")
 }
 
 func TestTerminalLigaturesSettingStillPersists(t *testing.T) {
@@ -419,7 +496,7 @@ func TestTerminalFindNavigationMovesTheCommandProjection(t *testing.T) {
 		t.Fatalf("first find reveal changed raw view offset to %d", got)
 	}
 
-	if !find.move(terminal, state.messages, 1) {
+	if moved, stop := find.move(terminal, state.messages, 1, true); !moved || stop != terminalFindStopNone {
 		t.Fatal("moving to the off-screen next match did not move the projection")
 	}
 	if find.active != 1 || !terminal.presentedContainsRetained(find.matches[1].Start.Line) {
@@ -596,4 +673,75 @@ func termRowText(row term.Row) string {
 		}
 	}
 	return strings.TrimRight(text.String(), " ")
+}
+
+func TestCommandProjectionHeldAcrossSynchronizedOutput(t *testing.T) {
+	state, session, _ := selectionState()
+	term := commandTestTerminal(t, 30, 6)
+	session.term = term
+	term.screen.SetSyncHold(term.holdSync)
+	feedCommandBlock(t, term, "show", "first\r\nsecond\r\n")
+	block := term.screen.CommandBlocks()[0].ID
+	geometry := state.terminalWindowLayout(session.ID)
+	paint := func() *gfx.Canvas {
+		canvas := &gfx.Canvas{}
+		canvas.BeginFrame()
+		state.paintGridControl(canvas, session, geometry, true)
+		canvas.EndFrame()
+		return canvas
+	}
+	for _, folded := range []bool{false, true} {
+		if folded && !term.toggleCommandBlock(block, 6) {
+			t.Fatal("could not fold block")
+		}
+		before := paint()
+		cursor, offset := term.presentedCursor(), term.presentedViewOffset()
+		rail, ok := before.HitBounds(term.commandFoldID(block))
+		if !ok {
+			t.Fatal("missing rail before sync")
+		}
+		term.screen.Write([]byte("\x1b[?2026h"))
+		term.screen.Write([]byte("progress"))
+		during := paint()
+		if area, ok := during.HitBounds(term.commandFoldID(block)); !ok || area != rail || !slices.Equal(before.Rectangles(), during.Rectangles()) || !slices.Equal(demoTexts(before), demoTexts(during)) {
+			t.Fatalf("held grid changed with folded=%t: %q -> %q", folded, demoTexts(before), demoTexts(during))
+		}
+		if term.presentedCursor() != cursor || term.presentedViewOffset() != offset || term.presentedCommandRow(0).folded != folded {
+			t.Fatal("projection moved during sync")
+		}
+		term.screen.Write([]byte("\x1b[?2026l"))
+		if !strings.Contains(termRowText(term.presentedRow(cursor.Y)), "progress") {
+			t.Fatal("updated prompt not shown at release")
+		}
+		term.screen.Write([]byte("\r\x1b[K$ "))
+	}
+	term.screen.Write([]byte("\x1b[?1049h\x1b[?2026h\x1b[?1049l"))
+	if term.commandBlocksActive() || !term.presentedAltScreen() {
+		t.Fatal("alternate snapshot picked up main screen blocks")
+	}
+	term.screen.Write([]byte("\x1b[?2026l"))
+	if !term.commandBlocksActive() {
+		t.Fatal("did not return to main screen")
+	}
+}
+
+func TestSynchronizedViewportIncludesEarlierBytesOfSameWrite(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		term := newTerminalWithScrollback(30, 3, 100)
+		term.setCommandBlocks(enabled)
+		term.screen.SetSyncHold(term.holdSync)
+		var now time.Duration
+		term.clock = func() time.Duration { return now }
+		term.screen.Write([]byte("one\r\ntwo\r\nthree"))
+		_ = term.presentedRow(0) // populate the layout before the scroll
+		term.screen.Write([]byte("\r\nfour\x1b[?2026h\r\nfive"))
+		if got := termRowText(term.presentedRow(0)); got != "two" || term.presentedViewOffset() != 0 {
+			t.Fatalf("blocks=%t: held top %q, expected the viewport ending in four", enabled, got)
+		}
+		now += terminalSyncTimeout
+		term.expireSync()
+		if got := termRowText(term.presentedRow(0)); got != "three" || term.presentedViewOffset() != 0 {
+			t.Fatalf("blocks=%t: released top %q, expected the viewport ending in five", enabled, got)
+		}
+	}
 }

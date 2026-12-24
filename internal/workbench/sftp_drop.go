@@ -418,8 +418,20 @@ func (state *State) dropDirectoryLabel(drop terminalDrop) string {
 }
 
 func (state *State) dropFolderGuidance(drop terminalDrop) string {
-	if session, ok := state.sessionByIDPointer(drop.session); ok && session.host.Protocol == protocolADB {
-		return state.messages.SFTPPickFolderTitle
+	if session, ok := state.sessionByIDPointer(drop.session); ok {
+		if session.host.Protocol == protocolADB {
+			return state.messages.SFTPPickFolderTitle
+		}
+		if session.shellRZ == sshconn.RZUnknown {
+			switch {
+			case state.sftpDropRZOff:
+				return state.messages.Tools.DropEnableRZ
+			case drop.rz:
+				return state.messages.Tools.DropRZSelection
+			default:
+				return state.messages.Tools.DropNeedShellPrompt
+			}
+		}
 	}
 	return state.messages.Tools.DropChooseSFTPFolder
 }
@@ -433,7 +445,8 @@ func (state *State) terminalUploadAt(x, y float32) (terminalDrop, bool) {
 	}
 	t := session.term
 	drop := terminalDrop{session: session.ID, bounds: bounds}
-	drop.rz = !state.sftpDropRZOff && session.shellRZProbed && session.shellRZAvailable && state.terminalDropShellReady(session, false)
+	rzUnknown := session.shellRZ == sshconn.RZUnknown
+	drop.rz = !state.sftpDropRZOff && (session.shellRZ == sshconn.RZAvailable || rzUnknown) && state.terminalDropShellReady(session, false)
 	if t.directoryConfirmed && validSyncDirectory(t.reportedDirectory.Path) {
 		drop.directory = t.reportedDirectory.Path
 		// A manual child reports only folders, so a fresh parent prompt
@@ -442,7 +455,7 @@ func (state *State) terminalUploadAt(x, y float32) (terminalDrop, bool) {
 		sharedLogin := t.injection.sharedToken && hasLoginCommand(session.host.LoginCommand)
 		drop.sftp = !t.injection.childDirectory && !sharedLogin && !t.commandActive
 	}
-	if !drop.rz && t.reportedDirectory.Path == "" && session.files == nil {
+	if !drop.rz && !rzUnknown && t.reportedDirectory.Path == "" && session.files == nil {
 		return terminalDrop{}, false
 	}
 	return drop, true
@@ -455,22 +468,24 @@ func (state *State) probeShellRZ(session *Session) {
 	if session == nil || session.isLocal() || session.conn == nil || session.containerCommand != "" {
 		return
 	}
-	prober, ok := session.conn.(interface{ ProbeRZ(context.Context) bool })
+	prober, ok := session.conn.(interface {
+		ProbeRZ(context.Context) sshconn.RZAvailability
+	})
 	if !ok {
 		return
 	}
 	id, conn := session.ID, session.conn
-	session.shellRZAvailable, session.shellRZProbed = false, false
+	session.shellRZ = sshconn.RZNotProbed
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		available := prober.ProbeRZ(ctx)
+		availability := prober.ProbeRZ(ctx)
 		state.aiPost(func(state *State) {
 			current, ok := state.sessionByIDPointer(id)
 			if !ok || current.conn != conn || current.term == nil {
 				return
 			}
-			current.shellRZAvailable, current.shellRZProbed = available, true
+			current.shellRZ = availability
 		})
 	}()
 }
@@ -481,7 +496,7 @@ func (state *State) probeShellRZ(session *Session) {
 // that prompt: its own hold and pending rz job are not a sign of other work.
 func (state *State) terminalDropShellReady(session *Session, armed bool) bool {
 	t := session.term
-	if t == nil || t.shell == nil || t.ended || t.promptDirty || session.containerCommand != "" ||
+	if t == nil || t.shell == nil || t.ended || session.containerCommand != "" ||
 		t.exec != nil || session.transfer.phase != transferNone ||
 		(!armed && (t.transferHoldsInput || session.rzsz != nil)) ||
 		t.injection.holding() || t.login.running || t.login.line != "" ||
@@ -491,10 +506,26 @@ func (state *State) terminalDropShellReady(session *Session, armed bool) bool {
 	if kind := t.shellKind(); kind != shellkind.POSIX && kind != shellkind.Unknown {
 		return false
 	}
-	if (t.commandReporting || t.folderIntegrationSeen) && t.promptIdle() {
+	if (t.commandReporting || t.folderIntegrationSeen) && t.promptIdle() && !t.promptDirty {
 		return true
 	}
+	// A gateway menu can take a selection key and open the target shell
+	// without an Enter to submit a line, so promptDirty stays set. The
+	// screen row proof below is about the current prompt: it may accept a
+	// redrawn prompt only after the key, never the row the key was typed at.
+	if t.promptDirty && !t.promptDrawnAfterInput() {
+		return false
+	}
 	return t.execQuiet(false) && t.idleNestedShellPrompt(state.now())
+}
+
+// promptDrawnAfterInput reports whether the live cursor row has changed since
+// the latest input was sent. A new shell prompt moves to another row or
+// redraws its content; a key still waiting for the remote to act on leaves
+// the row as it was.
+func (t *terminal) promptDrawnAfterInput() bool {
+	id, version := t.screen.LiveCursorStamp()
+	return id != t.inputLineID || version != t.inputLineVersion
 }
 
 // uploadToTerminalWithRZ sends dropped files with rz in the terminal's shell,
@@ -566,7 +597,7 @@ func (state *State) uploadToTerminalFolder(upload terminalDrop, paths []string) 
 		state.fileOpenNotice(nil, session.Title, state.dropFolderGuidance(upload), components.ToastWarning)
 		return true
 	}
-	if session.files == nil {
+	if session.files == nil || session.files.worker == nil {
 		state.openSFTP(session)
 	}
 	view := session.files

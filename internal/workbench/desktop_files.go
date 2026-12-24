@@ -26,6 +26,7 @@ import (
 
 // desktopFiles is a desktop session's side of that transfer.
 type desktopFiles struct {
+	receive desktopFileReceive
 	// remote is the session when its protocol can take files, nil for one that
 	// cannot (VNC).
 	remote desktop.FileClipboard
@@ -118,6 +119,9 @@ func filesKey(paths []string) string {
 // manager also leaves the files' names there as text, which must not be sent
 // instead of them.
 func (state *State) syncClipboardFiles(view *desktopView) bool {
+	if view.readOnly {
+		return false
+	}
 	paths, err := state.options.ClipboardFiles()
 	if err != nil || len(paths) == 0 {
 		view.files.sentKey = ""
@@ -140,6 +144,9 @@ func (state *State) syncClipboardFiles(view *desktopView) bool {
 // was just dropped with a clipboard the user copied before: that changes the
 // remote only once the user copies something new.
 func (state *State) dropDesktopFiles(view *desktopView, paths []string) {
+	if view.readOnly {
+		return
+	}
 	if text, err := state.options.ClipboardText(); err == nil {
 		view.sentClip = text
 	}
@@ -167,7 +174,7 @@ func (state *State) dropDesktopFiles(view *desktopView, paths []string) {
 // reports false when the paste is a paste of text.
 func (state *State) pasteFiles(view *desktopView) bool {
 	files := &view.files
-	if files.remote == nil || !view.clipboard || view.ended {
+	if files.remote == nil || !view.clipboard || view.ended || view.readOnly {
 		return false
 	}
 	if paths, err := state.options.ClipboardFiles(); err == nil && len(paths) > 0 {
@@ -203,8 +210,13 @@ func (state *State) pressPasteWhenOffered(view *desktopView) bool {
 	return true
 }
 
-// pasteChord presses Ctrl+V on the remote side and lets go of it.
+// pasteChord presses the remote's paste chord and lets go of it: Command+V on
+// a macOS desktop, Ctrl+V elsewhere.
 func (view *desktopView) pasteChord() {
+	if remotePastesWithCommand(view) {
+		view.tap([]desktop.Key{desktop.KeyMeta}, desktop.KeyEvent{Rune: 'v'})
+		return
+	}
 	view.remoteControlChord('v', false)
 }
 
@@ -212,6 +224,9 @@ func (view *desktopView) pasteChord() {
 // goroutine of its own. A request made while one is running replaces any waiting.
 func (state *State) offerDesktopFiles(view *desktopView, request fileOfferRequest) {
 	files := &view.files
+	if view.readOnly {
+		return
+	}
 	if files.remote == nil || view.ended || !view.clipboard {
 		if request.explicit {
 			message := state.messages.Tools.DesktopFilesUnsupported
@@ -392,23 +407,23 @@ func (state *State) receiveDesktopFiles(view *desktopView, files desktop.Receive
 	if state.options.SetClipboardFiles == nil {
 		return
 	}
-	previousKey := view.files.sentKey
-	view.files.sentKey = filesKey(files.Paths)
+	// Publish immediately after checking the clipboard sequence. Walking
+	// metadata for a large selection before the write can take long enough
+	// for the user to make another copy.
 	if err := state.options.SetClipboardFiles(files.Paths); err != nil {
-		view.files.sentKey = previousKey
 		state.status = fmt.Sprintf(m.DesktopFilesReceiveFailedFmt, err)
 		return
 	}
 	view.files.dropped = false
-	view.files.offeredKey = view.files.sentKey
 	// Remember what the system clipboard now reports, not only the paths that
 	// were put there: a platform may normalize them (a resolved symlink, for
 	// one), and the next sync compares against that same report.
-	view.files.sentKey = filesKey(files.Paths)
+	paths := files.Paths
 	if copied, err := state.options.ClipboardFiles(); err == nil && len(copied) > 0 {
-		view.files.sentKey = filesKey(copied)
-		view.files.offeredKey = view.files.sentKey
+		paths = copied
 	}
+	view.files.sentKey = filesKey(paths)
+	view.files.offeredKey = view.files.sentKey
 	if text, err := state.options.ClipboardText(); err == nil {
 		view.sentClip = text
 	}
@@ -461,7 +476,7 @@ func (state *State) pumpDesktopFileList(view *desktopView, lister desktop.FileLi
 		return
 	}
 	files.hasPending = false
-	if !state.ownsDesktopClipboard(view) || view.sharedGeneration != state.clipboardGeneration.Load() {
+	if !state.acceptFileList(view) {
 		lister.ReleaseRemoteFileList(list.Version)
 		return
 	}
@@ -476,9 +491,7 @@ func (state *State) pumpDesktopFileList(view *desktopView, lister desktop.FileLi
 	}
 	pending := summarizeRemoteFiles(list)
 	if pending.sizeKnown && pending.bytes <= autoReceiveBytes {
-		if err := lister.DownloadRemoteFileList(list.Version); err != nil {
-			state.status = fmt.Sprintf(state.messages.Tools.DesktopFilesReceiveFailedFmt, err)
-		}
+		state.downloadDesktopFiles(view, lister, list.Version)
 		return
 	}
 	files.pending, files.hasPending = pending, true
@@ -558,9 +571,11 @@ func (state *State) clickDesktopReceiveAccept(id gfx.ID) bool {
 	if !ok {
 		return true
 	}
-	if err := lister.DownloadRemoteFileList(files.pending.version); err != nil {
-		state.status = fmt.Sprintf(state.messages.Tools.DesktopFilesReceiveFailedFmt, err)
+	if !state.ownsDesktopClipboard(session.desk) || !state.fileCopyCurrent(session.desk, files.receive.accepted) {
+		lister.ReleaseRemoteFileList(files.pending.version)
+		return true
 	}
+	state.downloadDesktopFiles(session.desk, lister, files.pending.version)
 	return true
 }
 
@@ -587,9 +602,7 @@ func (state *State) promiseDesktopFiles(view *desktopView, lister desktop.FileLi
 			err = setErr
 		}
 	}
-	if downloadErr := lister.DownloadRemoteFileList(list.Version); downloadErr != nil {
-		state.status = fmt.Sprintf(state.messages.Tools.DesktopFilesReceiveFailedFmt, downloadErr)
-	}
+	state.downloadDesktopFiles(view, lister, list.Version)
 }
 
 // desktopFilePromises turns the remote's flat list into the promise tree the
@@ -771,7 +784,7 @@ func (state *State) desktopFilesError(err error, offer desktop.FileOffer) string
 // to, with the pane it fills: the picture of a session that is showing.
 func (state *State) desktopDropAt(x, y float32) (*Session, gfx.Rect, bool) {
 	session, bounds, ok := state.paneAt(x, y)
-	if !ok || session.desk == nil || session.desk.ended {
+	if !ok || session.desk == nil || session.desk.ended || session.desk.readOnly {
 		return nil, gfx.Rect{}, false
 	}
 	return session, bounds, true
